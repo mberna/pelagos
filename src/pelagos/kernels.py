@@ -569,41 +569,6 @@ def parity_from_hard_compact_with_zero_kernel(
                 tl.store(check_ok + b * C + i, ok)
 
 
-@triton.jit
-def zero_check_ok_inactive_kernel(
-    check_ok,  # [B,C] uint8
-    active,  # [B] uint8
-    B,
-    C,
-    BLOCK_B: tl.constexpr,
-    BLOCK_C: tl.constexpr,
-):
-    """Zero out check_ok for inactive lanes to ensure clean parity statistics.
-
-    This utility kernel ensures that inactive decoding lanes have zero check_ok values,
-    preventing them from contributing to convergence statistics.
-    """
-    pid_b = tl.program_id(0)
-    pid_c = tl.program_id(1)
-
-    b_idx = pid_b * BLOCK_B + tl.arange(0, BLOCK_B)
-    c_idx = pid_c * BLOCK_C + tl.arange(0, BLOCK_C)
-
-    mb = b_idx < B
-    mc = c_idx < C
-
-    # load active flags for this tile's rows
-    act = tl.load(active + b_idx, mask=mb, other=0)
-    inactive_rows = (act == 0) & mb
-
-    # broadcast to 2D tile
-    bb = b_idx[:, None]
-    cc = c_idx[None, :]
-    mask2d = inactive_rows[:, None] & mc[None, :]
-
-    tl.store(check_ok + bb * C + cc, 0, mask=mask2d)
-
-
 # fmt: off
 @triton.jit
 def check_and_select_kernel(
@@ -1429,40 +1394,6 @@ def permute_rows_kernel(
 
 
 @triton.jit
-def count_active_kernel(
-    active,  # [B] uint8 mask (1=active, 0=frozen)
-    out_count,  # [1] int32 (out) - total count of active lanes
-    B: tl.constexpr,
-    BLOCK_SIZE: tl.constexpr,
-):
-    """Count active lanes on device (replaces torch.count_nonzero().item()).
-
-    This kernel performs a device-side reduction to count the number of active
-    decoding lanes, avoiding host-device synchronization.
-
-    Args:
-        active: [B] active lane mask
-        out_count: [1] output count (device tensor)
-        B: batch size
-        BLOCK_SIZE: vectorization block size
-    """
-    pid = tl.program_id(axis=0)
-    if pid != 0:
-        return
-
-    count = tl.zeros((), dtype=tl.int32)
-    tile = 0
-    while tile < B:
-        offs = tile + tl.arange(0, BLOCK_SIZE)
-        m = offs < B
-        act = tl.load(active + offs, mask=m, other=0).to(tl.int32)
-        count += tl.sum(tl.where(m, act, 0), axis=0)
-        tile += BLOCK_SIZE
-
-    tl.store(out_count, count)
-
-
-@triton.jit
 def count_active_blocks_kernel(
     active,  # [B] uint8 mask (1=active, 0=frozen)
     block_counts,  # [num_blocks] int32 (out) - count of active per block
@@ -1542,23 +1473,6 @@ def compact_active_indices_kernel(
                 if write_pos < B:  # Safety check
                     tl.store(active_idx + write_pos, idx)
                 local_pos += 1
-
-
-@triton.jit
-def compare_count_changed_kernel(
-    new_count,  # [1] int32 - new active count
-    old_count,  # [1] int32 - old active count
-    changed_flag,  # [1] uint8 (out) - 1 if changed, 0 otherwise
-):
-    """Device-side comparison to check if active count changed (avoids host sync).
-
-    This kernel compares two device tensors and writes a flag, allowing
-    device-side control flow without host-device synchronization.
-    """
-    new = tl.load(new_count)
-    old = tl.load(old_count)
-    changed = (new != old).to(tl.uint8)
-    tl.store(changed_flag, changed)
 
 
 # ============================================================================
