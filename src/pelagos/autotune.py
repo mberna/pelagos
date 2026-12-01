@@ -673,14 +673,6 @@ def build_check_select_configs() -> list[triton.Config]:
     return _make_configs(space)
 
 
-def build_btile_transpose_configs() -> list[triton.Config]:
-    btile = _parse_list("RELAY_SWEEP_TR_BTILE", [8, 16, 32, 64, 128, 256])
-    wp = _parse_list("RELAY_SWEEP_TR_WARPS", [1, 2, 4])
-    stg = _parse_list("RELAY_SWEEP_TR_STAGES", [1, 2])
-    space = {"BTILE": btile, "num_warps": wp, "num_stages": stg}
-    return _make_configs(space)
-
-
 def build_parity_configs() -> list[triton.Config]:
     bs = _parse_list("RELAY_SWEEP_PAR_BLOCK", [1, 2, 4, 16, 32, 64, 128, 256])
     wp = _parse_list("RELAY_SWEEP_PAR_WARPS", [1, 2, 4])
