@@ -681,21 +681,6 @@ def build_parity_configs() -> list[triton.Config]:
     return _make_configs(space)
 
 
-def build_permute_configs() -> list[triton.Config]:
-    """Build autotune configurations for permute_rows_kernel.
-
-    The permute kernel copies edge rows in BTILE chunks, so we tune:
-    - BTILE: batch tile size for vectorized copying
-    - num_warps: number of warps per program
-    - num_stages: pipeline stages
-    """
-    btile = _parse_list("RELAY_SWEEP_PERM_BTILE", [64, 128, 256, 512])
-    wp = _parse_list("RELAY_SWEEP_PERM_WARPS", [1, 2, 4, 8])
-    stg = _parse_list("RELAY_SWEEP_PERM_STAGES", [1, 2])
-    space = {"BTILE": btile, "num_warps": wp, "num_stages": stg}
-    return _make_configs(space)
-
-
 def build_init_messages_configs() -> list[triton.Config]:
     """Build autotune configurations for init_messages_with_priors_EB_kernel.
 
@@ -714,29 +699,6 @@ def build_init_messages_configs() -> list[triton.Config]:
     wp = _parse_list("RELAY_SWEEP_INIT_WARPS", [2, 4, 8, 16])
     stg = _parse_list("RELAY_SWEEP_INIT_STAGES", [1, 2, 3, 4])
     space = {"BLOCK": bs, "num_warps": wp, "num_stages": stg}
-    return _make_configs(space)
-
-
-def build_persistent_bp_configs() -> list[triton.Config]:
-    """Build autotune configurations for persistent_bp_iterations_kernel.
-
-    The persistent kernel processes one batch lane at a time, running all iterations
-    inside a single kernel launch. It fuses C2V, V2C, parity, and selection operations.
-
-    We tune:
-    - BLOCK_SIZE: Vectorization block size for memory operations (affects coalescing)
-    - num_warps: Number of warps per program (affects occupancy and parallelism)
-    - num_stages: Pipeline stages (affects memory latency hiding)
-
-    Environment overrides:
-      - RELAY_SWEEP_PERSISTENT_BLOCK: comma list for BLOCK_SIZE (default: 16,32,64,128,256)
-      - RELAY_SWEEP_PERSISTENT_WARPS: comma list for num_warps (default: 1,2,4,8)
-      - RELAY_SWEEP_PERSISTENT_STAGES: comma list for num_stages (default: 1,2,3,4)
-    """
-    bs = _parse_list("RELAY_SWEEP_PERSISTENT_BLOCK", [16, 32, 64, 128, 256])
-    wp = _parse_list("RELAY_SWEEP_PERSISTENT_WARPS", [1, 2, 4, 8])
-    stg = _parse_list("RELAY_SWEEP_PERSISTENT_STAGES", [1, 2, 3, 4])
-    space = {"BLOCK_SIZE": bs, "num_warps": wp, "num_stages": stg}
     return _make_configs(space)
 
 
