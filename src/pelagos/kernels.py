@@ -20,9 +20,10 @@ in crates/relay_bp/src/bp/min_sum.rs, providing GPU acceleration for:
 - Memory management and tensor operations
 
 Key kernels:
-- c2v_min_sum_kernel: Implements min-sum check node updates
-- v2c_and_marginals_fused_gamma_kernel: Variable node updates with memory mixing
-- parity_*_kernel: Syndrome validation kernels
+- c2v_min_sum_btile_kernel: min-sum check node updates for a tile of batch lanes
+- v2c_and_gamma_btile_kernel / v2c_and_gamma_vtile_kernel: variable node updates with
+  memory mixing
+- parity_*_kernel and check_and_select_kernel: syndrome validation and solution selection
 - Various utility kernels for memory management and batch processing
 """
 
@@ -30,417 +31,11 @@ import triton
 import triton.language as tl
 
 
-@triton.jit
-def c2v_min_sum_kernel(
-    mu,
-    nu,  # [B,E]
-    chk_ptr,
-    chk_edges,  # CSR over checks -> edge IDs
-    syndrome,  # [B,C]
-    active,  # [B] uint8 mask (1=active, 0=frozen)
-    B,
-    C,
-    E,
-    alpha,
-    beta,
-    use_alpha: tl.constexpr,
-    use_beta: tl.constexpr,
-    dtype_enum: tl.constexpr,  # 0=fp16, 1=fp32, 2=fp64 (compile-time constant)
-    BLOCK_SIZE: tl.constexpr,
-    ROWS_PER_CHK: tl.constexpr,  # Number of check rows to process per program
-):
-    """Check-to-variable min-sum kernel implementing belief propagation check node updates.
-
-    This kernel implements the min-sum algorithm for check nodes in belief propagation,
-    corresponding to the compute_check_to_variable function in Rust min_sum.rs.
-
-    For each check node, it computes outgoing messages to variable nodes using:
-    1. Two-pass algorithm to find min1, min2, and parity
-    2. Min-sum rule with optional alpha/beta scaling
-    3. Syndrome integration for quantum error correction
-
-    Args:
-        mu, nu: Message tensors [B,E] (variable-to-check, check-to-variable)
-        chk_ptr, chk_edges: CSR representation of check constraints
-        syndrome: [B,C] syndrome bits from quantum measurements
-        active: [B] mask for active decoding lanes
-        B, C, E: batch size, number of checks, number of edges
-        alpha, beta: min-sum scaling parameters
-        use_alpha, use_beta: flags for parameter usage
-        dtype_enum: compile-time dtype selector (0=fp16, 1=fp32, 2=fp64)
-        BLOCK_SIZE: vectorization block size
-        ROWS_PER_CHK: number of check rows processed per program
-    """
-    pid = tl.program_id(axis=0)
-    base = pid * ROWS_PER_CHK
-
-    # Process up to ROWS_PER_CHK {b,i} pairs
-    for r in tl.static_range(0, ROWS_PER_CHK):
-        idx = base + r
-        # Only process if within bounds
-        if idx < B * C:
-            b = idx // C
-            i = idx % C
-
-            # Early-out for inactive lanes - check active status first
-            act_b = tl.load(active + b)
-            if act_b != 0:
-                # Only read CSR data for active lanes
-                row_start = tl.load(chk_ptr + i)
-                row_end = tl.load(chk_ptr + i + 1)
-                deg = row_end - row_start
-                if deg > 0:
-                    deg_is_one = deg == 1
-                    # PASS 1: Compute parity and find min1/min2 values (vectorized)
-                    neg_parity = tl.zeros((), dtype=tl.int32)
-                    # Use native dtype for min1/min2 (no casting)
-                    if dtype_enum == 0:  # fp16
-                        min1 = tl.full((), 1e30, dtype=tl.float16)
-                        min2 = tl.full((), 1e30, dtype=tl.float16)
-                    elif dtype_enum == 2:  # fp64
-                        min1 = tl.full((), 1e30, dtype=tl.float64)
-                        min2 = tl.full((), 1e30, dtype=tl.float64)
-                    else:  # fp32
-                        min1 = tl.full((), 1e30, dtype=tl.float32)
-                        min2 = tl.full((), 1e30, dtype=tl.float32)
-                    cnt1 = tl.zeros((), dtype=tl.int32)
-                    argmin_e = tl.full((), -1, dtype=tl.int32)
-
-                    tile = row_start
-                    while tile < row_end:
-                        offs = tile + tl.arange(0, BLOCK_SIZE)
-                        m = offs < row_end
-                        e = tl.load(chk_edges + offs, mask=m, other=0)
-                        mu_e = tl.load(mu + b * E + e, mask=m, other=0.0)
-
-                        # parity via xor of tile parity bits
-                        tile_par = tl.sum((mu_e < 0.0) & m, axis=0).to(tl.int32) & 1
-                        neg_parity = neg_parity ^ tile_par
-
-                        a = tl.abs(mu_e)
-                        a_mask = tl.where(m, a, 1e30)
-
-                        # tile min1/argmin and tie count
-                        pos1 = tl.argmax(-a_mask, axis=0)
-                        min1_t = tl.max(-a_mask, axis=0) * (-1.0)
-                        e1_t = tl.load(chk_edges + tile + pos1)
-                        cnt1_t = tl.sum(a_mask == min1_t, axis=0).to(tl.int32)
-                        # tile min2 (mask just one occurrence of min1)
-                        a_mask2 = tl.where(tl.arange(0, BLOCK_SIZE) == pos1, 1e30, a_mask)
-                        min2_t = tl.min(a_mask2, axis=0)
-
-                        # merge into global running mins and counts
-                        better1 = min1_t < min1
-                        argmin_e = tl.where(better1, e1_t, argmin_e)
-                        cnt1 = tl.where(
-                            better1, cnt1_t, tl.where(min1_t == min1, cnt1 + cnt1_t, cnt1)
-                        )
-                        min2 = tl.where(
-                            better1,
-                            tl.minimum(min1, min2_t),
-                            tl.where(
-                                min1_t == min1, tl.minimum(min2, min2_t), tl.minimum(min2, min1_t)
-                            ),
-                        )
-                        min1 = tl.where(better1, min1_t, min1)
-
-                        tile += BLOCK_SIZE
-
-                    # include syndrome bit in sign product
-                    syn = tl.load(syndrome + b * C + i).to(tl.int32) & 1
-                    # parity bit = (neg_parity & 1) XOR syn
-                    par_bit = (neg_parity & 1) ^ syn
-                    sign_prod = tl.where(par_bit == 0, 1.0, -1.0)
-
-                    # PASS 2: Write outgoing messages (vectorized)
-                    tile = row_start
-                    while tile < row_end:
-                        offs = tile + tl.arange(0, BLOCK_SIZE)
-                        m = offs < row_end
-                        e = tl.load(chk_edges + offs, mask=m, other=0)
-                        mu_e = tl.load(mu + b * E + e, mask=m, other=0.0)
-                        sgn_mu = tl.where(mu_e >= 0.0, 1.0, -1.0)
-
-                        is_argmin = e == argmin_e
-                        use_min2 = (cnt1 == 1) & is_argmin
-                        out_mag = tl.where(use_min2, min2, min1)
-                        # Degree-1 checks must send zero.
-                        out_mag = tl.where(deg_is_one, 0.0, out_mag)
-
-                        if use_alpha:
-                            out_mag = alpha * out_mag
-                        if use_beta:
-                            out_mag = tl.maximum(out_mag - beta, 0.0)
-
-                        nu_e = (sign_prod * sgn_mu) * out_mag
-                        # Store with appropriate dtype based on dtype_enum (compile-time optimized)
-                        if dtype_enum == 0:  # fp16
-                            tl.store(nu + b * E + e, nu_e.to(tl.float16), mask=m)
-                        elif dtype_enum == 2:  # fp64
-                            tl.store(nu + b * E + e, nu_e.to(tl.float64), mask=m)
-                        else:  # fp32 (dtype_enum == 1)
-                            tl.store(nu + b * E + e, nu_e, mask=m)
-
-                        tile += BLOCK_SIZE
-                # else: inactive lane — do nothing for this (b,i)
-
-
-@triton.jit
-def v2c_and_marginals_fused_gamma_kernel(
-    nu,
-    mu,  # [B,E]
-    var_ptr,
-    var_edges,  # CSR over vars -> edge IDs
-    lam,
-    posterior_ratios,
-    hard_dec,  # [B,V], [B,V], [B,V]
-    # lam: Current mixed beliefs [B,V]
-    # posterior_ratios: Posterior ratios/marginals [B,V] (matches Rust: posterior_ratios)
-    active,  # [B] uint8 mask (1=active)
-    log_prior_ratios,
-    gamma,  # [1,V] or [B,V], [B,V] - for gamma mixing
-    # log_prior_ratios: Prior log-likelihood ratios, [1,V] shared or [B,V] per-shot
-    # gamma: Memory strengths [B,V] (matches Rust: memory_strengths)
-    B,
-    V,
-    E,
-    dtype_enum: tl.constexpr,  # 0=fp16, 1=fp32, 2=fp64 (compile-time constant)
-    BLOCK_SIZE: tl.constexpr,
-    ROWS_PER_VAR: tl.constexpr,  # Number of variable rows to process per program
-    PRIOR_BATCHED: tl.constexpr = False,  # if True, log_prior_ratios is [B,V], else [1,V]
-):
-    """Variable-to-check kernel with fused gamma mixing for memory-based belief propagation.
-
-    This kernel implements variable node updates in belief propagation with memory mixing,
-    corresponding to the compute_variable_to_check function in Rust min_sum.rs.
-
-    For each variable node, it:
-    1. Loads previous iteration's marginal (posterior_prev) from posterior_ratios tensor
-    2. Applies gamma mixing: λ_mixed = (1-γ)*log_prior + γ*posterior_prev (Rust-compatible: uses previous posterior)
-    3. Computes incoming message sum from check nodes
-    4. Updates current marginal: posterior_curr = λ_mixed + sum(nu)
-    5. Updates hard decisions
-    6. Computes outgoing messages to check nodes
-
-    The gamma mixing implements the "memory" aspect of Relay-BP, matching Rust's behavior:
-    Rust uses: λ_mixed = (1-γ)*log_prior + γ*posterior_prev, then posterior = λ_mixed + sum(nu)
-    This ensures identical convergence behavior with the Rust reference implementation.
-
-    Note: posterior_ratios is always stored (required for next iteration's gamma mixing).
-
-    Args:
-        nu, mu: Message tensors [B,E] (check-to-variable, variable-to-check)
-        var_ptr, var_edges: CSR representation of variable constraints
-        lam, posterior_ratios, hard_dec: [B,V] beliefs, marginals, hard decisions
-        active: [B] mask for active decoding lanes
-        log_prior_ratios, gamma: [1,V], [B,V] prior beliefs and memory strengths
-        B, V, E: batch size, number of variables, number of edges
-        dtype_enum: compile-time dtype selector (0=fp16, 1=fp32, 2=fp64)
-        BLOCK_SIZE: vectorization block size
-        ROWS_PER_VAR: number of variable rows processed per program
-    """
-    pid = tl.program_id(axis=0)
-    base = pid * ROWS_PER_VAR
-
-    # Process up to ROWS_PER_VAR {b,j} pairs
-    for r in tl.static_range(0, ROWS_PER_VAR):
-        idx = base + r
-        # Only process if within bounds
-        if idx < B * V:
-            b = idx // V
-            j = idx % V
-
-            # Early-out for inactive lanes - check active status first
-            act_b = tl.load(active + b)
-            if act_b != 0:
-                # Only read CSR data for active lanes
-                row_start = tl.load(var_ptr + j)
-                row_end = tl.load(var_ptr + j + 1)
-
-                # Load previous iteration's marginal (posterior_prev) for Rust-compatible gamma mixing
-                # Rust uses: λ_mixed = (1-γ)*log_prior + γ*posterior_prev, then posterior = λ_mixed + sum(nu)
-                posterior_bj_prev = tl.load(
-                    posterior_ratios + b * V + j
-                )  # Previous iteration's marginal/posterior
-
-                # FUSED GAMMA MIXING (Rust-compatible): λ = (1-γ)*log_prior + γ*posterior_prev
-                # Use storage dtype directly for all computations (fp16/fp32/fp64)
-                g_bj = tl.load(gamma + b * V + j)  # [B,V]
-                if PRIOR_BATCHED:
-                    log_prior_j = tl.load(log_prior_ratios + b * V + j)  # [B,V]
-                else:
-                    log_prior_j = tl.load(log_prior_ratios + j)  # [1,V]
-                lam_bj_mixed = (1.0 - g_bj) * log_prior_j + g_bj * posterior_bj_prev
-
-                # PASS 1: Sum incoming messages from check nodes (vectorized)
-                # Use fp32 accumulators for fp16/fp32 storage, fp64 for fp64
-                if dtype_enum == 2:  # fp64
-                    sum_nu = tl.zeros((), dtype=tl.float64)
-                else:  # fp16 or fp32
-                    sum_nu = tl.zeros((), dtype=tl.float32)
-                tile = row_start
-                while tile < row_end:
-                    offs = tile + tl.arange(0, BLOCK_SIZE)
-                    m = offs < row_end
-                    e = tl.load(var_edges + offs, mask=m, other=0)
-                    nu_e = tl.load(nu + b * E + e, mask=m, other=0.0)
-                    # nu_e is already in correct dtype, no conversion needed
-                    sum_nu += tl.sum(tl.where(m, nu_e, 0.0), axis=0)
-                    tile += BLOCK_SIZE
-
-                # Compute current marginal: posterior = λ_mixed + sum(nu) (matches Rust posterior_ratios update)
-                posterior_bj_curr = lam_bj_mixed + sum_nu
-                # Always store posterior_ratios for next iteration's gamma mixing (required for Rust compatibility)
-                tl.store(posterior_ratios + b * V + j, posterior_bj_curr)
-                # Match Rust convergence rule Bit::from(posterior <= 0)
-                tl.store(hard_dec + b * V + j, (posterior_bj_curr <= 0.0).to(tl.uint8))
-
-                # Store mixed lambda for next iteration (used in message computation)
-                tl.store(lam + b * V + j, lam_bj_mixed)
-
-                # PASS 2: Write outgoing messages using mixed lambda (matches Rust schedule)
-                tile = row_start
-                while tile < row_end:
-                    offs = tile + tl.arange(0, BLOCK_SIZE)
-                    m = offs < row_end
-                    e = tl.load(var_edges + offs, mask=m, other=0)
-                    nu_e = tl.load(nu + b * E + e, mask=m, other=0.0)
-                    # Use lam_bj_mixed (current iteration's mixed belief) to compute mu, matching Rust
-                    # nu_e is already in correct dtype, no conversion needed
-                    mu_e = lam_bj_mixed + (sum_nu - nu_e)
-                    # mu_e is already in storage dtype (computed from storage dtype values), no conversion needed
-                    tl.store(mu + b * E + e, mu_e, mask=m)
-                    tile += BLOCK_SIZE
-            # else: inactive — do nothing (no loads, no stores)
-
-
 PARITY_CONFIGS = [
     triton.Config({"BLOCK_SIZE": 32}, num_warps=2, num_stages=2),
     triton.Config({"BLOCK_SIZE": 64}, num_warps=2, num_stages=2),
     triton.Config({"BLOCK_SIZE": 128}, num_warps=4, num_stages=2),
 ]
-
-
-@triton.jit
-def parity_per_check_kernel(
-    posterior_ratios,  # [B,V] fp32 (read-only)
-    chk_ptr,
-    chk_edges,  # CSR over checks -> edge IDs
-    edge_var,  # [E] var index per edge
-    syndrome,  # [B,C] uint8
-    check_ok,  # [B,C] uint8 (out)
-    B,
-    C,
-    V,
-    E,
-    BLOCK_SIZE: tl.constexpr,
-    ROWS_PER_CHK: tl.constexpr,  # Number of check rows to process per program
-):
-    """Parity check kernel for syndrome validation using belief marginals.
-
-    This kernel validates whether the current hard decisions satisfy all check constraints,
-    corresponding to the check_convergence function in Rust min_sum.rs.
-
-    For each check constraint, it computes the parity of connected variable bits
-    and compares with the syndrome to determine if the constraint is satisfied.
-
-    Args:
-        posterior_ratios: [B,V] belief marginals (read-only)
-        chk_ptr, chk_edges: CSR representation of check constraints
-        edge_var: [E] variable index for each edge
-        syndrome: [B,C] syndrome bits from quantum measurements
-        check_ok: [B,C] output mask for satisfied constraints
-        B, C, V, E: batch size, checks, variables, edges
-        BLOCK_SIZE: vectorization block size
-        ROWS_PER_CHK: number of check rows processed per program
-    """
-    pid = tl.program_id(axis=0)
-    base = pid * ROWS_PER_CHK
-
-    # Process up to ROWS_PER_CHK {b,i} pairs
-    for r in tl.static_range(0, ROWS_PER_CHK):
-        idx = base + r
-        # Only process if within bounds
-        if idx < B * C:
-            b = idx // C
-            i = idx % C
-
-            row_start = tl.load(chk_ptr + i)
-            row_end = tl.load(chk_ptr + i + 1)
-            par = tl.zeros((), dtype=tl.int32)
-
-            tile = row_start
-            while tile < row_end:
-                offs = tile + tl.arange(0, BLOCK_SIZE)
-                m = offs < row_end
-                e = tl.load(chk_edges + offs, mask=m, other=0)
-                v = tl.load(edge_var + e, mask=m, other=0)
-                posterior_v = tl.load(posterior_ratios + b * V + v, mask=m, other=0.0)
-                # Match Rust: Bit::from(posterior <= 0)
-                bits = (posterior_v <= 0.0).to(tl.int32) & 1
-                par = par ^ (tl.sum(bits & m.to(tl.int32), axis=0) & 1)
-                tile += BLOCK_SIZE
-
-            syn = tl.load(syndrome + b * C + i).to(tl.int32) & 1
-            ok = (par == syn).to(tl.uint8)
-            tl.store(check_ok + b * C + i, ok)
-
-
-@triton.jit
-def parity_from_hard_kernel(
-    hard_dec,  # [B,V] uint8
-    chk_ptr,
-    chk_edges,  # CSR over checks -> edge IDs
-    edge_var,  # [E] var index per edge
-    syndrome,  # [B,C] uint8
-    check_ok,  # [B,C] uint8 (out)
-    B,
-    C,
-    V,
-    E,
-    BLOCK_SIZE: tl.constexpr,
-    ROWS_PER_CHK: tl.constexpr,  # Number of check rows to process per program
-):
-    """Parity check kernel for syndrome validation using hard decisions.
-
-    This kernel validates check constraints using pre-computed hard decisions,
-    optimized for throughput mode to avoid reading posterior_ratios when hard_dec is already available.
-
-    Args:
-        hard_dec: [B,V] hard decisions (0/1 bits)
-        chk_ptr, chk_edges: CSR representation of check constraints
-        edge_var: [E] variable index for each edge
-        syndrome: [B,C] syndrome bits from quantum measurements
-        check_ok: [B,C] output mask for satisfied constraints
-        B, C, V, E: batch size, checks, variables, edges
-        BLOCK_SIZE: vectorization block size
-        ROWS_PER_CHK: number of check rows processed per program
-    """
-    pid = tl.program_id(axis=0)
-    base = pid * ROWS_PER_CHK
-    for r in tl.static_range(0, ROWS_PER_CHK):
-        idx = base + r
-        if idx < B * C:
-            b = idx // C
-            i = idx % C
-
-            row_start = tl.load(chk_ptr + i)
-            row_end = tl.load(chk_ptr + i + 1)
-            par = tl.zeros((), dtype=tl.int32)
-
-            tile = row_start
-            while tile < row_end:
-                offs = tile + tl.arange(0, BLOCK_SIZE)
-                m = offs < row_end
-                e = tl.load(chk_edges + offs, mask=m, other=0)
-                v = tl.load(edge_var + e, mask=m, other=0)
-                bits = tl.load(hard_dec + b * V + v, mask=m, other=0).to(tl.int32) & 1
-                par = par ^ (tl.sum(bits & m.to(tl.int32), axis=0) & 1)
-                tile += BLOCK_SIZE
-
-            syn = tl.load(syndrome + b * C + i).to(tl.int32) & 1
-            ok = (par == syn).to(tl.uint8)
-            tl.store(check_ok + b * C + i, ok)
 
 
 @triton.jit
@@ -460,7 +55,7 @@ def parity_from_hard_compact_kernel(
     BLOCK_SIZE: tl.constexpr,
     ROWS_PER_CHK: tl.constexpr,  # Number of check rows to process per program
 ):
-    """Parity check kernel for active lanes only (throughput mode optimization).
+    """Parity check kernel for active lanes only.
 
     This kernel validates check constraints for only the active decoding lanes,
     reducing computation when many lanes have already converged.
@@ -814,58 +409,6 @@ def freeze_finished_lanes_kernel(
 
 # fmt: off
 @triton.jit
-def init_messages_kernel(
-    mu,
-    nu,                         # [B,E] messages - default mode layout
-    edge_var,                   # [E] variable index for each edge
-    log_prior_ratios,           # [V] shared or [B,V] per-shot prior log-likelihood ratios
-    B,
-    E,
-    V,                          # batch size, number of edges, number of variables
-    dtype_enum: tl.constexpr,   # 0=fp16, 1=fp32, 2=fp64
-    BLOCK: tl.constexpr,
-    PRIOR_BATCHED: tl.constexpr = False,  # if True, log_prior_ratios is [B,V], else [V]
-):
-# fmt: on
-    """Initialize message tensors: nu to zero, mu to prior values (for [B,E] layout).
-
-    Note: This is used for default mode. For throughput mode with [E,B] layout,
-    use init_messages_with_priors_EB_kernel.
-    """
-    pid = tl.program_id(axis=0)
-    N = B * E
-    offs = pid * BLOCK + tl.arange(0, BLOCK)
-    m = offs < N
-
-    # Compute batch and edge indices for [B,E] layout
-    b_idx = offs // E
-    e_idx = offs % E
-
-    # Additional safety: ensure indices are within bounds
-    m = m & (b_idx < B) & (e_idx < E)
-
-    # Zero nu (check-to-variable messages)
-    z = tl.zeros((BLOCK,), dtype=tl.float32)
-    tl.store(nu + offs, z, mask=m)
-
-    # Initialize mu (variable-to-check messages) to prior values
-    j = tl.load(edge_var + e_idx, mask=m, other=0)
-    if PRIOR_BATCHED:
-        prior = tl.load(log_prior_ratios + b_idx * V + j, mask=m, other=0.0)
-    else:
-        prior = tl.load(log_prior_ratios + j, mask=m, other=0.0)
-
-    # Store with appropriate dtype based on dtype_enum (compile-time optimized)
-    if dtype_enum == 0:  # fp16
-        tl.store(mu + offs, prior.to(tl.float16), mask=m)
-    elif dtype_enum == 2:  # fp64
-        tl.store(mu + offs, prior.to(tl.float64), mask=m)
-    else:  # fp32 (dtype_enum == 1)
-        tl.store(mu + offs, prior, mask=m)
-
-
-# fmt: off
-@triton.jit
 def init_messages_with_priors_EB_kernel(
     muT,
     nuT,               # [E,B] messages - throughput layout
@@ -1019,8 +562,6 @@ def unfreeze_finished_lanes_kernel(active, found_count, stop_nconv):  # [B] uint
         tl.store(active + b, 1)
 
 
-
-
 # fmt: off
 @triton.jit
 def _c2v_tile_stats(mu_tile, mask2d, min1, min2, cnt1, neg_parity, BLOCK_SIZE: tl.constexpr,
@@ -1145,12 +686,6 @@ def c2v_min_sum_btile_kernel(
     dtype_enum: tl.constexpr,  # 0=fp16, 1=fp32, 2=fp64 (compile-time constant)
     BLOCK_SIZE: tl.constexpr,
     BTILE: tl.constexpr,
-    chk_start: int,            # Start check index for block-layered (0 = all checks)
-    chk_end: int,              # End check index for block-layered (0 = all checks, means C)
-    edge_var,                  # [E] int32 - variable index per edge (only used when use_delta=True)
-    L,                         # [B,V] - per-lane marginals (only used when use_delta=True)
-    V: int,                    # number of variables
-    use_delta: tl.constexpr,  # if True, run delta-trick variant
     S=0,
     MSG_SLOT: tl.constexpr = False,
     nuc=0,
@@ -1165,28 +700,11 @@ def c2v_min_sum_btile_kernel(
 # fmt: on
     """Check-to-variable min-sum over [E,B] layout, vectorized across BTILE batch lanes.
     Each program processes one check row i and updates all its edges' nuT[:, b:b+BTILE].
-
-    For block-layered scheduling:
-    - chk_start, chk_end: Process only checks in range [chk_start, chk_end)
-    - If chk_end == 0, processes all checks (flood-fill mode)
     """
     i = tl.program_id(axis=0)
     btile_id = tl.program_id(axis=1)
-
-    # Block-layered: adjust check index if range is specified
-    if chk_end > 0:
-        # Block-layered mode: i is relative to block, add chk_start offset
-        chk_idx = chk_start + i
-        if chk_idx >= chk_end:
-            return  # Out of block range
-    else:
-        # Flood-fill mode: i is absolute check index
-        chk_idx = i
-        if chk_idx >= C:
-            return
-
-    # Use chk_idx instead of i for all check operations
-    i = chk_idx
+    if i >= C:
+        return
     b0 = btile_id * BTILE
     pos = b0 + tl.arange(0, BTILE)
     mpos = pos < B_active
@@ -1223,7 +741,7 @@ def c2v_min_sum_btile_kernel(
         min2 = tl.full((BTILE,), 1e30, dtype=tl.float32)
     cnt1 = tl.zeros((BTILE,), dtype=tl.int32)
 
-    if (not use_delta) and (row_end - row_start <= BLOCK_SIZE):
+    if row_end - row_start <= BLOCK_SIZE:
         # Whole row in one tile: load mu once and reuse it for the output pass.
         offs = row_start + tl.arange(0, BLOCK_SIZE)
         mrow = offs < row_end
@@ -1259,17 +777,11 @@ def c2v_min_sum_btile_kernel(
             mrow = offs < row_end
             evec = tl.load(chk_edges + offs, mask=mrow, other=0)  # [BLOCK_SIZE]
             mask2d = (mrow[:, None]) & (mb[None, :])
-            if use_delta:
-                v_idx = tl.load(edge_var + evec, mask=mrow, other=0)
-                L_tile = tl.load(L + (bs[None, :] * V) + v_idx[:, None], mask=mask2d, other=0.0)
-                nu_old = tl.load(nuT + (evec[:, None]) * ms + mc[None, :], mask=mask2d, other=0.0)
-                mu_tile = L_tile - nu_old
-            else:
-                mu_tile = tl.load(
-                    muT + (evec[:, None]) * ms + mc[None, :], mask=mask2d, other=0.0
-                )  # [BLOCK_SIZE, BTILE]
-                if MU16:
-                    mu_tile = mu_tile.to(tl.float32)
+            mu_tile = tl.load(
+                muT + (evec[:, None]) * ms + mc[None, :], mask=mask2d, other=0.0
+            )  # [BLOCK_SIZE, BTILE]
+            if MU16:
+                mu_tile = mu_tile.to(tl.float32)
             min1, min2, cnt1, neg_parity = _c2v_tile_stats(
                 mu_tile, mask2d, min1, min2, cnt1, neg_parity, BLOCK_SIZE, dtype_enum
             )
@@ -1291,15 +803,9 @@ def c2v_min_sum_btile_kernel(
             mrow = offs < row_end
             evec = tl.load(chk_edges + offs, mask=mrow, other=0)
             mask2d = (mrow[:, None]) & (mb[None, :])
-            if use_delta:
-                v_idx = tl.load(edge_var + evec, mask=mrow, other=0)
-                L_tile = tl.load(L + (bs[None, :] * V) + v_idx[:, None], mask=mask2d, other=0.0)
-                nu_old = tl.load(nuT + (evec[:, None]) * ms + mc[None, :], mask=mask2d, other=0.0)
-                mu_tile = L_tile - nu_old
-            else:
-                mu_tile = tl.load(muT + (evec[:, None]) * ms + mc[None, :], mask=mask2d, other=0.0)
-                if MU16:
-                    mu_tile = mu_tile.to(tl.float32)
+            mu_tile = tl.load(muT + (evec[:, None]) * ms + mc[None, :], mask=mask2d, other=0.0)
+            if MU16:
+                mu_tile = mu_tile.to(tl.float32)
             if CODE:
                 code = _c2v_tile_code(mu_tile, mask2d, min1, cnt1)
                 tl.store(nuc + (evec[:, None]) * ms + mc[None, :], code, mask=mask2d)
@@ -1309,11 +815,6 @@ def c2v_min_sum_btile_kernel(
                     use_alpha, use_beta, dtype_enum,
                 )  # fmt: skip
                 tl.store(nuT + (evec[:, None]) * ms + mc[None, :], nu_new, mask=mask2d)
-            # Delta-trick: update L in place for this block (conflict-free layers: no races)
-            if use_delta:
-                delta = nu_new - nu_old
-                new_L = L_tile + delta
-                tl.store(L + (bs[None, :] * V) + v_idx[:, None], new_L, mask=mask2d)
             tile += BLOCK_SIZE
 
 
@@ -1343,9 +844,6 @@ def v2c_and_gamma_btile_kernel(
     BLOCK_SIZE: tl.constexpr,
     BTILE: tl.constexpr,
     WRITE_HARD: tl.constexpr,
-    block_vars,      # [num_block_vars] int32 - variable indices for block (can be None pointer for flood-fill)
-    block_var_ptr,   # [num_blocks+1] int32 - prefix sum for block_vars (can be None pointer for flood-fill)
-    block_idx: int,  # Block index for block-layered (-1 = flood-fill, use all vars)
     PRIOR_BATCHED: tl.constexpr = False,  # if True, log_prior_ratios is [B,V], else [V]
     S=0,
     MSG_SLOT: tl.constexpr = False,
@@ -1364,29 +862,11 @@ def v2c_and_gamma_btile_kernel(
     3. Compute sum_nu (incoming messages)
     4. Compute M_curr = λ_mixed + sum(nu)
     5. Write muT (outgoing messages)
-
-    For block-layered scheduling:
-    - block_vars, block_var_ptr, block_idx: Process only variables in the specified block
-    - If block_idx == -1, processes all variables (flood-fill mode)
     """
-    var_list_idx = tl.program_id(
-        axis=0
-    )  # Index into block_vars list (or variable index in flood-fill)
+    j = tl.program_id(axis=0)
     btile_id = tl.program_id(axis=1)
-
-    # Block-layered: get variable index from block_vars list
-    if block_idx >= 0:
-        # Block-layered mode: var_list_idx is index into block_vars for this block
-        var_start = tl.load(block_var_ptr + block_idx)
-        var_end = tl.load(block_var_ptr + block_idx + 1)
-        if var_list_idx >= (var_end - var_start):
-            return  # Out of block variable range
-        j = tl.load(block_vars + var_start + var_list_idx)
-    else:
-        # Flood-fill mode: var_list_idx is absolute variable index
-        j = var_list_idx
-        if j >= V:
-            return
+    if j >= V:
+        return
     b0 = btile_id * BTILE
     pos = b0 + tl.arange(0, BTILE)
     mpos = pos < B_active
@@ -1612,44 +1092,6 @@ def check_ok_from_par_kernel(
     tl.store(check_ok + b * C + c, (p == syn).to(tl.uint8), mask=m)
 
 
-# fmt: off
-@triton.jit
-def post_from_L_kernel(
-    L,
-    posterior_ratios,
-    hard_dec,       # [B,V], [B,V], [B,V]
-    active_idx,     # [B_active]
-    B,
-    B_active,
-    V,
-    dtype_enum: tl.constexpr,
-    BLOCK_V: tl.constexpr,
-):
-# fmt: on
-    """Update posterior_ratios and hard_dec from L for active lanes only.
-
-    This is used by layered delta-trick mode where L already contains the
-    current per-variable marginals.
-    """
-    j = tl.program_id(axis=0)  # variable index
-    btile_id = tl.program_id(axis=1)
-    if j >= V:
-        return
-    b0 = btile_id * BLOCK_V
-    pos = b0 + tl.arange(0, BLOCK_V)
-    mpos = pos < B_active
-    bs = tl.load(active_idx + pos, mask=mpos, other=0)
-
-    # Load L and write posterior + hard_dec
-    if dtype_enum == 2:  # fp64
-        L_tile = tl.load(L + bs * V + j, mask=mpos, other=0.0).to(tl.float64)
-    else:
-        # For fp16/fp32 storage, do the compare in fp32
-        L_tile = tl.load(L + bs * V + j, mask=mpos, other=0.0).to(tl.float32)
-    tl.store(posterior_ratios + bs * V + j, L_tile, mask=mpos)
-    tl.store(hard_dec + bs * V + j, (L_tile <= 0.0).to(tl.uint8), mask=mpos)
-
-
 @triton.jit
 def permute_rows_kernel(
     srcEB,
@@ -1793,214 +1235,6 @@ def dtype_str_to_enum(data_type_str: str) -> int:
         ValueError: If data_type_str is not one of the supported values
     """
     return {"float16": 0, "float32": 1, "float64": 2}[data_type_str]
-
-
-# ============================================================================
-# C2V Kernel with Batch-Organized Grid-Stride Pattern
-# ============================================================================
-
-
-# fmt: off
-@triton.jit
-def c2v_min_sum_grid_stride_kernel(
-    # Message tensors
-    mu,
-    nu,              # [B,E]
-    # CSR graph data
-    chk_ptr,
-    chk_edges,       # CSR over checks -> edge IDs
-    var_ptr,
-    var_edges,       # CSR over vars -> edge IDs
-    edge_var,        # [E] var index per edge
-    # Beliefs and decisions
-    lam,
-    posterior_ratios,
-    hard_dec,        # [B,V], [B,V], [B,V]
-    # Inputs
-    syndrome,        # [B,C]
-    log_prior_ratios,
-    gamma,           # [1,V], [B,V]
-    active,          # [B] uint8 mask
-    # Solution tracking
-    check_ok,        # [B,C] uint8 (temporary)
-    best_weights,
-    best_errors,     # [B] dtype, [B,V] uint8
-    valid_solutions,
-    found_count,     # [B] uint8, [B] int32
-    wj,              # [V] dtype (log prior ratios for weight)
-    # Parameters
-    B,
-    C,
-    V,
-    E,
-    iteration: int,  # Current iteration number (for alpha schedule)
-    alpha_base,      # Base alpha value (or 0 for schedule)
-    alpha_scaling: float,  # Alpha scaling factor (for schedule)
-    use_alpha: tl.constexpr,
-    use_beta: tl.constexpr,
-    beta: float,
-    in_leg: tl.constexpr,
-    dtype_enum: tl.constexpr,
-    BLOCK_SIZE: tl.constexpr,
-    ROWS_PER_CHK: tl.constexpr,
-    ROWS_PER_VAR: tl.constexpr,
-):
-# fmt: on
-    """C2V (check-to-variable) kernel with batch-organized grid-stride parallelism.
-
-    This kernel only performs the C2V phase. V2C, parity, and selection phases run
-    in separate kernel launches after this kernel completes, providing implicit barriers
-    (kernel launch completion) between phases:
-    - C2V completes -> V2C starts (V2C reads nu written by C2V)
-    - V2C completes -> parity starts (parity reads hard_dec written by V2C)
-    - parity completes -> selection starts (selection reads check_ok written by parity)
-
-    Key differences from c2v_min_sum_kernel:
-    1. Grid-stride pattern: Batch-organized (processes consecutive checks per batch lane)
-       vs flat pattern (processes all (batch,check) pairs in flat order)
-    2. Alpha schedule: Computes alpha per iteration internally vs pre-computed alpha passed in
-    3. Better cache locality: When ROWS_PER_CHK > 1, consecutive checks per lane improve cache hits
-
-
-
-    """
-    pid = tl.program_id(axis=0)
-    grid_size = tl.num_programs(axis=0)
-
-    # Compute work dimensions (grid-stride pattern)
-    # Each program processes ROWS_PER_CHK consecutive checks/vars
-    work_dim = max(C, V)
-    # Calculate which batch lane and starting check/var this program handles
-    # Programs are organized as: program handles (batch_lane, starting_check/var)
-    # Total work items per batch = (work_dim + ROWS_PER_CHK - 1) // ROWS_PER_CHK
-    work_items_per_batch = (work_dim + ROWS_PER_CHK - 1) // ROWS_PER_CHK
-    work_item_idx = pid % work_items_per_batch
-    b = pid // work_items_per_batch
-
-    if b >= B:
-        return
-
-    # Check if lane is active
-    active_b = tl.load(active + b)
-    if active_b == 0:
-        return
-
-    # Starting check/var index for this program
-    start_check_var = work_item_idx * ROWS_PER_CHK
-
-    # Compute alpha for this iteration (once per program, not per check/var)
-    if use_alpha:
-        if alpha_base == 0.0:
-            exp_arg = -((iteration + 1) / alpha_scaling) * 0.6931471805599453
-            alpha_iter = 1.0 - tl.exp(exp_arg)
-        elif alpha_base < 0.0:
-            alpha_iter = 1.0
-        else:
-            alpha_iter = alpha_base
-    else:
-        alpha_iter = 1.0
-
-    # PHASE 1: C2V (Check-to-Variable) - Process ROWS_PER_CHK consecutive checks
-    r = 0
-    while r < ROWS_PER_CHK:
-        i = start_check_var + r  # Process consecutive checks
-        if i < C:
-            row_start = tl.load(chk_ptr + i)
-            row_end = tl.load(chk_ptr + i + 1)
-            deg = row_end - row_start
-
-            if deg > 0:
-                deg_is_one = deg == 1
-                neg_parity = tl.zeros((), dtype=tl.int32)
-
-                if dtype_enum == 0:  # fp16
-                    min1 = tl.full((), 1e30, dtype=tl.float16)
-                    min2 = tl.full((), 1e30, dtype=tl.float16)
-                elif dtype_enum == 2:  # fp64
-                    min1 = tl.full((), 1e30, dtype=tl.float64)
-                    min2 = tl.full((), 1e30, dtype=tl.float64)
-                else:  # fp32
-                    min1 = tl.full((), 1e30, dtype=tl.float32)
-                    min2 = tl.full((), 1e30, dtype=tl.float32)
-                cnt1 = tl.zeros((), dtype=tl.int32)
-                argmin_e = tl.full((), -1, dtype=tl.int32)
-
-                tile = row_start
-                while tile < row_end:
-                    offs = tile + tl.arange(0, BLOCK_SIZE)
-                    m = offs < row_end
-                    e = tl.load(chk_edges + offs, mask=m, other=0)
-                    mu_e = tl.load(mu + b * E + e, mask=m, other=0.0)
-
-                    tile_par = tl.sum((mu_e < 0.0) & m, axis=0).to(tl.int32) & 1
-                    neg_parity = neg_parity ^ tile_par
-
-                    a = tl.abs(mu_e)
-                    a_mask = tl.where(m, a, 1e30)
-
-                    pos1 = tl.argmax(-a_mask, axis=0)
-                    min1_t = tl.max(-a_mask, axis=0) * (-1.0)
-                    e1_t = tl.load(chk_edges + tile + pos1)
-                    cnt1_t = tl.sum(a_mask == min1_t, axis=0).to(tl.int32)
-                    a_mask2 = tl.where(tl.arange(0, BLOCK_SIZE) == pos1, 1e30, a_mask)
-                    min2_t = tl.min(a_mask2, axis=0)
-
-                    better1 = min1_t < min1
-                    argmin_e = tl.where(better1, e1_t, argmin_e)
-                    cnt1 = tl.where(better1, cnt1_t, tl.where(min1_t == min1, cnt1 + cnt1_t, cnt1))
-                    min2 = tl.where(
-                        better1,
-                        tl.minimum(min1, min2_t),
-                        tl.where(
-                            min1_t == min1, tl.minimum(min2, min2_t), tl.minimum(min2, min1_t)
-                        ),
-                    )
-                    min1 = tl.where(better1, min1_t, min1)
-
-                    tile += BLOCK_SIZE
-
-                syn = tl.load(syndrome + b * C + i).to(tl.int32) & 1
-                par_bit = (neg_parity & 1) ^ syn
-                sign_prod = tl.where(par_bit == 0, 1.0, -1.0)
-
-                # PASS 2: Write outgoing messages
-                tile = row_start
-                while tile < row_end:
-                    offs = tile + tl.arange(0, BLOCK_SIZE)
-                    m = offs < row_end
-                    e = tl.load(chk_edges + offs, mask=m, other=0)
-                    mu_e = tl.load(mu + b * E + e, mask=m, other=0.0)
-                    sgn_mu = tl.where(mu_e >= 0.0, 1.0, -1.0)
-
-                    is_argmin = e == argmin_e
-                    use_min2 = (cnt1 == 1) & is_argmin
-                    out_mag = tl.where(use_min2, min2, min1)
-                    out_mag = tl.where(deg_is_one, 0.0, out_mag)
-
-                    if use_alpha:
-                        out_mag = alpha_iter * out_mag
-                    if use_beta:
-                        out_mag = tl.maximum(out_mag - beta, 0.0)
-
-                    nu_e = (sign_prod * sgn_mu) * out_mag
-                    if dtype_enum == 0:  # fp16
-                        tl.store(nu + b * E + e, nu_e.to(tl.float16), mask=m)
-                    elif dtype_enum == 2:  # fp64
-                        tl.store(nu + b * E + e, nu_e.to(tl.float64), mask=m)
-                    else:  # fp32
-                        tl.store(nu + b * E + e, nu_e, mask=m)
-
-                    tile += BLOCK_SIZE
-
-        r += 1
-
-    # NOTE: V2C, parity, and selection phases removed from iteration-fused kernel to ensure
-    # memory consistency. Different programs can execute in parallel on different SMs, so they
-    # can be at different phases simultaneously, causing race conditions. Separate kernel launches
-    # provide implicit barriers (kernel launch completion) between phases, ensuring correctness:
-    # - C2V completes -> V2C starts (V2C reads nu written by C2V)
-    # - V2C completes -> parity starts (parity reads hard_dec written by V2C)
-    # - parity completes -> selection starts (selection reads check_ok written by parity)
 
 
 # ============================================================================

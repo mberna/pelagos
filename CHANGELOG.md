@@ -22,15 +22,15 @@ All notable changes to Pelagos are documented in this file. The format is based 
   a paired statistical comparison (McNemar on failures and convergence, iteration shift)
   for changes that are not bit-identical. No decoder changes. See
   [docs/benchmarking.md](docs/benchmarking.md).
-- Opt-in throughput switches for `RelayBPDecoder` in throughput mode, also accepted in
+- Throughput switches for `RelayBPDecoder`, also accepted in
   `RelayDecoder`'s `backend_config`: `v2c_kernel="vtile"` (variable-tiled v2c kernel),
   `tail_max_active` (separately tuned kernel configs for the last few active lanes),
   `done_check_interval` (read the all-done flag every N iterations), `msg_layout="slot"`
   (messages indexed by active-lane slot), `c2v_msg="code"` (compressed check-to-variable
   messages), `recompact_frac` (rebuild the active-lane list when few lanes remain),
   `parity="sparse"` (incremental parity) and `overlap_select` (parity, select and freeze on a
-  second CUDA stream). All are off by default, and each leaves every output bitwise equal
-  to the default path.
+  second CUDA stream). Each leaves every output bitwise equal to the generic path; see
+  Changed for which of them are now the defaults.
 - Opt-in `mu_dtype="float16"` for `RelayBPDecoder` (and `backend_config`), with
   `c2v_msg="code"` and `data_type="float32"`: variable-to-check messages are stored in fp16,
   saturated to +-60000, and converted to fp32 when loaded; all arithmetic stays fp32. Outputs
@@ -40,7 +40,7 @@ All notable changes to Pelagos are documented in this file. The format is based 
   `backend_config`): `refill_slots` lane slots decode all shots of one `decode` call, and a
   slot whose shot finishes loads the next queued shot at the next boundary step (every
   `refill_interval` iterations). Per-shot outputs are bitwise equal to the decoder without
-  refill at a batch size of `refill_slots`. Single GPU, throughput mode; unsupported options
+  refill at a batch size of `refill_slots`. Single GPU; unsupported options
   raise `ValueError`. `python -m pelagos.bench.throughput` gains `--shots-per-call` to compare
   refill against chunked decoding of the same shots. See
   [docs/benchmarking.md](docs/benchmarking.md#continuous-batching-refill).
@@ -52,6 +52,7 @@ All notable changes to Pelagos are documented in this file. The format is based 
   instead of one `np.dot` per shot on the host. Decodings and all other fields are unchanged;
   `decoding_quality` can differ from the per-shot sum in the last float64 bits.
 - Faster throughput-mode defaults, with corrections, convergence and iteration counts
+- Faster defaults, with corrections, convergence and iteration counts
   unchanged: `done_check_interval` defaults to 64 (the host reads the all-done flag once per
   64 iterations instead of every iteration), the v2c kernels no longer store the mixed
   priors (`lambda_`), which nothing reads, and `check_and_select_kernel` is autotuned on an
@@ -59,6 +60,28 @@ All notable changes to Pelagos are documented in this file. The format is based 
   longer varies between tune caches. The chosen select config sets the summation order of
   `weights`, which can differ from before in the last float32 bits. Autotune cache entries
   for the select kernel carry a new key, so it is retuned once.
+- `RelayBPDecoder` (and `RelayDecoder`'s `backend_config`) now default to the variable-tiled
+  v2c kernel, slot message layout, coded check-to-variable messages and tail kernel configs:
+  `v2c_kernel="vtile"`, `msg_layout="slot"`, `c2v_msg="code"` and `tail_max_active=64`. On an
+  H100 this is 1.8x to 3.0x the previous throughput on the bundled bivariate-bicycle
+  circuits, with the same outputs. `v2c_kernel="btile"`, `msg_layout="lane"`,
+  `c2v_msg="full"` and `tail_max_active=0` restore the previous kernels; `v2c_kernel="btile"`
+  needs `c2v_msg="full"`. The first decode on an empty autotune cache tunes more kernels: up
+  to about 30 s longer on an H100.
+
+### Removed
+
+- The `perf` argument of `RelayBPDecoder` (and the `"perf"` key of `RelayDecoder`'s
+  `backend_config`, and `--perf` of `pelagos_benchmark.py`), with the row-wise
+  `perf="default"` path and its kernels. The decoder always runs the batched throughput
+  kernels, which are faster from a few shots per call upwards (on an H100, 1.9x at 16 shots and
+  11x at 1000 shots on the bundled [[72,12,6]] circuit). `pelagos_benchmark.py` previously
+  defaulted to `--perf default`.
+- Layered scheduling: the `scheduling` argument and `layered_k_iters`,
+  `layered_block_policy`, `layered_num_blocks`, `layered_target_edges_per_block` and
+  `layered_block_seed` of `RelayBPDecoder` and `RelayDecoder`'s `backend_config`, the
+  `--scheduling` and `--layered-*` flags of `pelagos_benchmark.py`, and the block-layered and
+  delta-trick kernel paths. Every iteration is flood-fill (all checks, then all variables).
 
 ### Fixed
 

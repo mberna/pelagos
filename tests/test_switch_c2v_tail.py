@@ -40,15 +40,13 @@ def test_c2v_btile_block_size_invariant() -> None:
     chk_edges = torch.from_numpy(rng.permutation(E).astype(np.int32)).to(dev)
     active = torch.ones(B, dtype=torch.uint8, device=dev)
     active_idx = torch.from_numpy(np.sort(rng.choice(B, n_active, replace=False))).int().to(dev)
-    dummy = torch.zeros(1, 1, device=dev)
     ref = None
     for block, btile in [(1, 64), (8, 64), (64, 16), (256, 4), (256, 16)]:
         nuT = torch.zeros(E, B, device=dev)
         grid = (C, (n_active + btile - 1) // btile)
         c2v_min_sum_btile_kernel[grid](
             muT, nuT, torch.from_numpy(chk_ptr).to(dev), chk_edges, syn, active_idx, active,
-            B, n_active, C, E, 0.0, 0.0, False, False, 1, block, btile, 0, 0,
-            torch.zeros(E, dtype=torch.int32, device=dev), dummy, 1, False,
+            B, n_active, C, E, 0.0, 0.0, False, False, 1, block, btile,
         )  # fmt: skip
         torch.cuda.synchronize()
         if ref is None:
@@ -73,7 +71,7 @@ def _decode(tail: int, v2c_kernel: str, B: int = 128) -> dict:
     syn = torch.from_numpy(((H @ e.T) % 2).T.astype(np.uint8)).cuda()
     dec = RelayBPDecoder(
         H_csr=H, error_priors=p, pre_iter=20, num_sets=12, set_max_iter=20, stop_nconv=5,
-        algo="relay", perf="throughput", seed=3, v2c_kernel=v2c_kernel, tail_max_active=tail,
+        algo="relay", seed=3, v2c_kernel=v2c_kernel, c2v_msg="full", tail_max_active=tail,
     )  # fmt: skip
     out = dec.decode(syn)
     return {k: v for k, v in out.items() if isinstance(v, torch.Tensor)}
@@ -92,7 +90,7 @@ def test_tail_rejects_negative() -> None:
 
     H, p = _code()
     with pytest.raises(ValueError, match="tail_max_active"):
-        RelayBPDecoder(H_csr=H, error_priors=p, algo="relay", perf="throughput", tail_max_active=-1)
+        RelayBPDecoder(H_csr=H, error_priors=p, algo="relay", tail_max_active=-1)
 
 
 def _decoder(tail: int):
@@ -101,7 +99,7 @@ def _decoder(tail: int):
     H, p = _code()
     return RelayBPDecoder(
         H_csr=H, error_priors=p, pre_iter=10, num_sets=4, set_max_iter=10, stop_nconv=2,
-        algo="relay", perf="throughput", seed=3, v2c_kernel="vtile", tail_max_active=tail,
+        algo="relay", seed=3, v2c_kernel="vtile", tail_max_active=tail,
     ), H, p  # fmt: skip
 
 

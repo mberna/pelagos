@@ -66,8 +66,7 @@ solutions or after the last leg, writes their outputs at their shot's row, loads
 queued shots into the freed slots and starts the next leg of the other ended slots.
 
 ```python
-dec = RelayBPDecoder(H, priors, refill=True, refill_slots=1000, refill_interval=8,
-                     v2c_kernel="vtile", tail_max_active=64, msg_layout="slot", c2v_msg="code")
+dec = RelayBPDecoder(H, priors, refill=True, refill_slots=1000, refill_interval=8)
 out = dec.decode(syndromes)          # all N shots in one call, N >> refill_slots
 print(dec.last_refill_stats)         # boundary_steps, mean_free_slots, idle_slot_iterations
 ```
@@ -78,9 +77,8 @@ order of `weights`). Refill pays off when shots finish at very different times, 
 batch spends many iterations on a short tail of unconverged shots; when most shots run the
 same number of iterations there is no tail to recover and refill can be slower.
 
-Refill requires throughput mode, `algo="relay"`, one GPU, `pre_iter >= 1`,
-`gamma_draw="broadcast"`, flood-fill scheduling and a constant (or no) normalized min-sum
-alpha, and rejects `fast_max_unconverged_pct`, `recompact_frac > 0` and `overlap_select`.
+Refill requires `algo="relay"`, one GPU, `pre_iter >= 1`, `gamma_draw="broadcast"` and a
+constant (or no) normalized min-sum alpha, and rejects `fast_max_unconverged_pct`, `recompact_frac > 0` and `overlap_select`.
 `decode` rejects `init_posterior`, `init_gamma`, `skip_relay_legs`, `pre_iter_override`,
 `return_last_posterior` and `prior_llr`.
 

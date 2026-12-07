@@ -36,7 +36,6 @@ except Exception:
 
 from .decoder import RelayBPDecoder as TritonDecoder
 
-
 # Upper bound on the float64 copy of a row block made by _decoding_weights.
 _WEIGHTS_BLOCK_BYTES = 256 * 1024**2
 
@@ -143,7 +142,7 @@ class RelayDecoder:
             - ``msl_config``: Min-sum configuration dict (error_priors, alpha, gamma0, ...)
             - ``relay_config``: Relay-BP configuration dict
             - ``data_type``: decoder numeric type ("float", "float32", "int", ...)
-            - ``backend_config``: Triton backend-specific knobs (dtype, perf, device, fast_max_unconverged_pct, ...)
+            - ``backend_config``: Triton backend-specific knobs (dtype, device, fast_max_unconverged_pct, ...)
         """
         if msl_config is None or relay_config is None:
             raise ValueError("msl_config and relay_config must be provided to Triton RelayDecoder")
@@ -151,7 +150,6 @@ class RelayDecoder:
         msl_config = dict(msl_config)
         relay_config = dict(relay_config)
         backend_config = dict(backend_config or {})
-
         # Min-sum / memory configuration
         error_priors = msl_config.get("error_priors")
         if error_priors is None:
@@ -192,7 +190,6 @@ class RelayDecoder:
             raise ValueError(f"Unsupported data_type for Triton backend: {data_type_cfg!r}")
         self.data_type = data_type_cfg
 
-        perf = backend_config.get("perf", "throughput")
         device = backend_config.get("device", (0,))
         # Normalize device specification so that the underlying Triton decoder
         # always sees a type it can handle. Its _parse_device_spec expects a
@@ -207,12 +204,6 @@ class RelayDecoder:
             device = [device]
         fast_max_unconverged_pct = backend_config.get("fast_max_unconverged_pct", None)
         bitpack_output = bool(backend_config.get("bitpack_output", False))
-        scheduling = backend_config.get("scheduling", "flood-fill")
-        layered_k_iters = backend_config.get("layered_k_iters", 0)
-        layered_block_policy = backend_config.get("layered_block_policy", "contiguous")
-        layered_num_blocks = backend_config.get("layered_num_blocks", None)
-        layered_target_edges_per_block = backend_config.get("layered_target_edges_per_block", None)
-        layered_block_seed = backend_config.get("layered_block_seed", 42)
 
         # Algorithm mode: "relay" (default) or "plain"
         algo = backend_config.get("algo", "relay")
@@ -260,24 +251,17 @@ class RelayDecoder:
             gamma_draw=gamma_draw,
             bitpack_output=bitpack_output,
             algo=algo,
-            perf=perf,
             alpha_iteration_scaling_factor=float(alpha_iteration_scaling_factor),
             explicit_gammas=explicit_gammas,
             gamma_dist_interval_by_error=gamma_dist_interval_by_error,
             fast_max_unconverged_pct=fast_max_unconverged_pct,
-            scheduling=scheduling,
-            layered_k_iters=layered_k_iters,
-            layered_block_policy=layered_block_policy,
-            layered_num_blocks=layered_num_blocks,
-            layered_target_edges_per_block=layered_target_edges_per_block,
-            layered_block_seed=layered_block_seed,
             unconverged_correction=unconverged_correction,
             **process_options,
-            v2c_kernel=str(backend_config.get("v2c_kernel", "btile")),
-            tail_max_active=int(backend_config.get("tail_max_active", 0)),
+            v2c_kernel=str(backend_config.get("v2c_kernel", "vtile")),
+            tail_max_active=int(backend_config.get("tail_max_active", 64)),
             done_check_interval=int(backend_config.get("done_check_interval", 64)),
-            msg_layout=str(backend_config.get("msg_layout", "lane")),
-            c2v_msg=str(backend_config.get("c2v_msg", "full")),
+            msg_layout=str(backend_config.get("msg_layout", "slot")),
+            c2v_msg=str(backend_config.get("c2v_msg", "code")),
             recompact_frac=float(backend_config.get("recompact_frac", 0.0)),
             parity=str(backend_config.get("parity", "gather")),
             mu_dtype=str(backend_config.get("mu_dtype", "same")),
@@ -656,12 +640,6 @@ class ObservableDecoderRunner:
         else:
             H_np = np.asarray(H, dtype=np.uint8)
             S = ((H_np @ errors.T) % 2).astype(np.uint8).T
-
-        # If decoder uses check permutation, apply it to syndromes to match permuted graph
-        # The graph was built with H[check_permutation, :], so syndromes need to be permuted too
-        if self.decoder._dec.check_permutation is not None:
-            perm = self.decoder._dec.check_permutation
-            S = S[:, perm]
 
         # Decode on GPU (multi-GPU handled transparently by decode()).
         # Keep tensor on CPU here. decode() places each GPU's slice directly,

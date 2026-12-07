@@ -234,60 +234,12 @@ def parse_args():
     # Mode parameter
     parser.add_argument("--mode", choices=["relay", "plain"], default="relay")
     parser.add_argument(
-        "--perf",
-        choices=["default", "throughput"],
-        default="default",
-        help="Kernel execution path (default=row-wise)",
-    )
-    parser.add_argument(
         "--data-type",
         dest="data_type",
         choices=["float16", "float32", "float64"],
         default="float32",
         help="Numeric data type (float16/float32/float64).",
     )
-    parser.add_argument(
-        "--scheduling",
-        choices=["flood-fill", "layered"],
-        default="flood-fill",
-        help='Iteration scheduling mode: "flood-fill" (default, all checks then all vars) or "layered" (block-layered for first K iterations, then flood-fill). Only supported in throughput mode.',
-    )
-    parser.add_argument(
-        "--layered-k-iters",
-        type=int,
-        default=0,
-        dest="layered_k_iters",
-        help='Number of layered iterations per leg (default: 0, disabled). When scheduling="layered" and layered_k_iters > 0, first K iterations use block-layered, remaining use flood-fill. Only used when scheduling="layered" and perf="throughput".',
-    )
-    parser.add_argument(
-        "--layered-block-policy",
-        choices=["contiguous", "permute", "strided_interleaving", "color", "color_use_delta_trick"],
-        default="contiguous",
-        dest="layered_block_policy",
-        help='Block policy for layered scheduling: contiguous (default), permute (random), strided_interleaving (cyclic, requires --layered-num-blocks), color (conflict-free layers via graph coloring), or color_use_delta_trick (conflict-free layers + delta-trick, Triton/throughput only). Only used when scheduling="layered".',
-    )
-    parser.add_argument(
-        "--layered-num-blocks",
-        type=int,
-        default=None,
-        dest="layered_num_blocks",
-        help='Explicit number of blocks for layered scheduling (default: None, computed from target_edges_per_block). Only used when scheduling="layered".',
-    )
-    parser.add_argument(
-        "--layered-target-edges-per-block",
-        type=int,
-        default=None,
-        dest="layered_target_edges_per_block",
-        help='Target edges per block for automatic block sizing (default: 200000). Only used when scheduling="layered" and layered_num_blocks is None.',
-    )
-    parser.add_argument(
-        "--layered-block-seed",
-        type=int,
-        default=42,
-        dest="layered_block_seed",
-        help='Random seed for permute block policy (default: 42). Only used when scheduling="layered" and layered_block_policy="permute".',
-    )
-
     # Circuit parameters
     parser.add_argument(
         "--circuit",
@@ -469,7 +421,6 @@ def run_relay_bp_experiment(
     parallel=True,
     seed=0,
     backend: str | None = None,
-    perf: str = "default",
     data_type: str = "float32",
     export_matrices: bool = False,
 ):
@@ -495,7 +446,6 @@ def run_relay_bp_experiment(
         parallel=parallel,
         seed=seed,
         backend=backend,
-        perf=perf,
         data_type=data_type,
         export_matrices=export_matrices,
     )
@@ -532,21 +482,10 @@ def run_bp_experiment_core(
     parallel=True,
     seed=0,
     backend: str | None = None,
-    perf: str = "default",
     data_type: str = "fp32",
     export_matrices: bool = False,
     debug: bool = False,
     gpus: Optional[str] = None,  # Comma-separated GPU IDs (e.g., "0,1,2") or None for default [0]
-    scheduling: str = "flood-fill",  # "flood-fill" or "layered"
-    layered_k_iters: int = 0,  # Number of layered iterations per leg
-    layered_block_policy: str = "contiguous",  # "contiguous", "permute", or "strided_interleaving"
-    layered_num_blocks: Optional[
-        int
-    ] = None,  # Explicit number of blocks (if None, computed from target_edges_per_block)
-    layered_target_edges_per_block: Optional[
-        int
-    ] = None,  # Target edges per block (default: 200000)
-    layered_block_seed: int = 42,  # Random seed for "permute" policy
     sample_only: bool = False,
     hamming_weight: bool = False,  # Report Hamming-weight stats of decoded errors
 ):
@@ -767,7 +706,6 @@ def run_bp_experiment_core(
         "stim_seed": seed,
         # Determinism-affecting runtime knobs
         "backend": backend,
-        "perf": perf,
         "data_type": data_type,
         "batch": int(batch),
         "target_errors": int(target_errors),
@@ -882,15 +820,8 @@ def run_bp_experiment_core(
 
             backend_config = {
                 "data_type": data_type,
-                "perf": perf,
                 "device": device_spec,
                 "algo": "relay",
-                "scheduling": scheduling,
-                "layered_k_iters": layered_k_iters,
-                "layered_block_policy": layered_block_policy,
-                "layered_num_blocks": layered_num_blocks,
-                "layered_target_edges_per_block": layered_target_edges_per_block,
-                "layered_block_seed": layered_block_seed,
             }
             if fast_max_unconverged_pct is not None:
                 backend_config["fast_max_unconverged_pct"] = fast_max_unconverged_pct
@@ -975,11 +906,8 @@ def run_bp_experiment_core(
             }
             backend_config_plain = {
                 "data_type": data_type,
-                "perf": perf,
                 "device": device_spec,
                 "algo": "plain",
-                "scheduling": scheduling,  # Also support layered for plain mode
-                "layered_k_iters": layered_k_iters,
             }
 
             decoder = TritonRelayDecoder(
@@ -1041,7 +969,6 @@ def run_bp_experiment_core(
                     dem=dem,
                     backend=backend,
                     algo="relay",
-                    perf=perf,
                     dtype=data_type,
                     pre_iter=1,
                     num_sets=0,
@@ -1063,7 +990,6 @@ def run_bp_experiment_core(
                     dem=dem,
                     backend=backend,
                     algo="plain",
-                    perf=perf,
                     dtype=data_type,
                     pre_iter=1,
                     num_sets=0,
@@ -1799,24 +1725,6 @@ def run_bp_experiment_core(
     if hamming_weight_stats is not None:
         results["hamming_weight"] = hamming_weight_stats
 
-    # Scheduling info
-    results["scheduling"] = scheduling
-    results["layered_k_iters"] = layered_k_iters
-    results["layered_block_policy"] = layered_block_policy
-    results["layered_num_blocks"] = layered_num_blocks
-    results["max_intra_block_overlap"] = None  # Default
-
-    # Get max_intra_block_overlap from Triton decoder if available
-    if backend == "triton" and scheduling == "layered":
-        try:
-            dec = observable_decoder.decoder._dec
-            if dec.block_overlap_stats is not None:
-                results["max_intra_block_overlap"] = dec.block_overlap_stats.get(
-                    "max_intra_block_overlap"
-                )
-        except Exception:
-            pass
-
     # Per-shot and totals
     if start_time and end_time and total_shots > 0:
         total_runtime_seconds = end_time - start_time
@@ -1859,7 +1767,6 @@ def run_plain_bp_experiment(
     parallel=True,
     seed=0,
     backend: str | None = None,
-    perf: str = "default",
     algo: str = "plain",
     dtype: str = "fp16",
 ):
@@ -1885,7 +1792,6 @@ def run_plain_bp_experiment(
         parallel=parallel,
         seed=seed,
         backend=backend,
-        perf=perf,
         data_type=dtype,
     )
 
@@ -1912,7 +1818,6 @@ def main():
     log.info(f"  Error Rate: {args.error_rate}")
     log.info(f"  Basis: {args.basis}")
     log.info(f"  Mode: {args.mode}")
-    log.info(f"  Perf: {args.perf}")
     log.info(f"  Backend: {args.backend or 'rust'}")
     log.info(f"  Data type: {args.data_type}")
 
@@ -1940,27 +1845,6 @@ def main():
         log.info(f"  Set Max Iterations: {args.set_max_iter}")
         log.info(f"  Alpha (normalized min-sum): {args.alpha}")
         log.info(f"  Gamma0 (memory strength): {args.gamma0}")
-
-    # Scheduling parameters (only meaningful for throughput mode)
-    log.info("Scheduling Parameters:")
-    log.info(f"  Mode: {args.scheduling}")
-    if args.scheduling != "flood-fill":
-        log.info(f"  Block Policy: {args.layered_block_policy}")
-        log.info(
-            f"  Num Blocks: {args.layered_num_blocks if args.layered_num_blocks is not None else 'auto'}"
-        )
-        if args.layered_k_iters == 0:
-            log.info(f"  Layered K Iterations: 0 (flood-fill only)")
-        elif args.layered_k_iters < 0:
-            log.info(f"  Layered K Iterations: {args.layered_k_iters} (always layered)")
-        else:
-            log.info(
-                f"  Layered K Iterations: {args.layered_k_iters} (layered first, then flood-fill)"
-            )
-        if args.layered_target_edges_per_block is not None:
-            log.info(f"  Target Edges Per Block: {args.layered_target_edges_per_block}")
-        if args.layered_block_policy == "permute":
-            log.info(f"  Block Seed: {args.layered_block_seed}")
 
     # Validate that max_shots is divisible by batch_size (to avoid partial batches)
     if args.max_shots % args.batch != 0:
@@ -2039,17 +1923,10 @@ def main():
         parallel=args.parallel,
         seed=args.seed,
         backend=args.backend,
-        perf=args.perf,
         data_type=args.data_type,
         debug=args.debug,
         export_matrices=args.export_matrices,
         gpus=args.gpus,
-        scheduling=args.scheduling,
-        layered_k_iters=args.layered_k_iters,
-        layered_block_policy=args.layered_block_policy,
-        layered_num_blocks=args.layered_num_blocks,
-        layered_target_edges_per_block=args.layered_target_edges_per_block,
-        layered_block_seed=args.layered_block_seed,
         sample_only=args.sample_only,
         hamming_weight=args.hamming_weight,
     )

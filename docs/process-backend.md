@@ -15,8 +15,7 @@ with RelayDecoder(
     msl_config=msl_config,
     relay_config=relay_config,
     data_type="float32",
-    backend_config={"execution": "process", "device": [0, 1],
-                    "perf": "throughput", "algo": "relay"},
+    backend_config={"execution": "process", "device": [0, 1], "algo": "relay"},
 ) as decoder:
     runner = ObservableDecoderRunner(decoder, observables_matrix)
     results = runner.from_errors_decode_observables_detailed_batch(errors)
@@ -31,7 +30,7 @@ The default remains `execution="thread"`. For the low-level API, import
 * Inputs must be host (CPU) arrays or tensors; results are CPU tensors owned by the caller.
 * Workers start once and are reused across calls. Reuse one instance across batches, and
   close it when done, or use it as a context manager as above.
-* Concurrent calls on one instance, layered scheduling, and the advanced per-call `decode()`
+* Concurrent calls on one instance and the advanced per-call `decode()`
   arguments are not supported. They raise an error rather than being silently ignored.
 * The process backend requires a POSIX system (Linux).
 

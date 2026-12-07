@@ -89,7 +89,6 @@ def _run_btile(p: dict, btile: int = 16) -> dict:
         q["gamma"], q["post"], q["hard"], q["active_idx"], q["active"],
         q["B"], q["B_active"], q["V"], q["E"],
         dtype_enum=q["dtype_enum"], BLOCK_SIZE=1, BTILE=btile, WRITE_HARD=True,
-        block_vars=q["var_ptr"][:1], block_var_ptr=q["var_ptr"][:2], block_idx=-1,
         PRIOR_BATCHED=q["prior_batched"],
     )  # fmt: skip
     torch.cuda.synchronize()
@@ -173,7 +172,7 @@ def _decode(v2c_kernel: str, B: int) -> dict:
     H, p = _code()
     dec = RelayBPDecoder(
         H_csr=H, error_priors=p, pre_iter=20, num_sets=10, set_max_iter=20, stop_nconv=5,
-        algo="relay", perf="throughput", seed=3, v2c_kernel=v2c_kernel,
+        algo="relay", seed=3, v2c_kernel=v2c_kernel, c2v_msg="full",
     )  # fmt: skip
     out = dec.decode(_syndromes(H, p, B, seed=B))
     return {k: v for k, v in out.items() if isinstance(v, torch.Tensor)}
@@ -191,7 +190,7 @@ def test_vtile_rejects_unknown_variant() -> None:
 
     H, p = _code()
     with pytest.raises(ValueError, match="v2c_kernel"):
-        RelayBPDecoder(H_csr=H, error_priors=p, algo="relay", perf="throughput", v2c_kernel="x")
+        RelayBPDecoder(H_csr=H, error_priors=p, algo="relay", v2c_kernel="x")
 
 
 def test_vtile_tune_cache_key_distinct(tmp_path, monkeypatch: pytest.MonkeyPatch) -> None:

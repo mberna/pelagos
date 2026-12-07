@@ -48,7 +48,7 @@ def _relay(overlap: bool, B: int, **kw) -> dict:
     H, p = _code()
     dec = RelayBPDecoder(
         H_csr=H, error_priors=p, pre_iter=30, num_sets=12, set_max_iter=30, stop_nconv=5,
-        algo="relay", perf="throughput", seed=3, v2c_kernel="vtile", done_check_interval=4,
+        algo="relay", seed=3, v2c_kernel="vtile", done_check_interval=4,
         overlap_select=overlap, normalized_min_sum_alpha=0.0, **kw,
     )  # fmt: skip
     return _tensors(dec.decode(_syndromes(H, p, B, seed=B)))
@@ -70,12 +70,12 @@ def test_overlap_identical_all_switches() -> None:
 
 
 def test_overlap_validation() -> None:
-    """The overlap with sparse parity or layered scheduling raises ValueError."""
+    """The overlap with sparse parity raises ValueError."""
     from pelagos.decoder import RelayBPDecoder
 
     H, p = _code()
     with pytest.raises(ValueError, match="overlap_select"):
         RelayBPDecoder(
-            H_csr=H, error_priors=p, algo="relay", perf="throughput", v2c_kernel="vtile",
+            H_csr=H, error_priors=p, algo="relay", v2c_kernel="vtile",
             parity="sparse", overlap_select=True,
         )  # fmt: skip
