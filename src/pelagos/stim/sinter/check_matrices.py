@@ -43,6 +43,11 @@ class CheckMatrices:
                 If none, we try to detect if decomposable to reduce decoding time.
             prune_decided_errors: Prune decided errors at construction time.
             threshold: A threshold magnitude to clamp probabilities of 0+threshold -> 0 and 1-threshold -> 1 for error pruning.
+                Must satisfy ``0 <= threshold < 0.5`` when pruning (see ``prune_decided_errors``).
+
+        Raises:
+            ValueError: If the dem is not decomposable as requested, or if pruning with a
+                ``threshold`` outside ``[0, 0.5)``.
         """
         # We use belief matchings utilities to extract the decoding matrices
         try:
@@ -84,15 +89,30 @@ class CheckMatrices:
     def prune_decided_errors(self, threshold: float = 0.0) -> CheckMatrices:
         """Prune decided errors from the check matrices.
 
+        Mechanisms with prior at most ``threshold`` are dropped as never occurring, and
+        mechanisms with prior at least ``1 - threshold`` are dropped as always occurring.
+        The always-occurring mechanisms are recorded in ``syndrome_bias`` (detector
+        parity, shape ``[num_detectors]``) and ``observables_bias`` (observable parity,
+        shape ``[num_observables]``), both ``None`` when there are none. The decoder does
+        not apply them: callers XOR ``syndrome_bias`` into each syndrome before decoding
+        and ``observables_bias`` into each predicted observable vector after it.
+
         Args:
             threshold: A threshold magnitude to clamp probabilities of 0+threshold -> 0 and 1-threshold -> 1 for error pruning.
+                Must satisfy ``0 <= threshold < 0.5``: at 0.5 or more the two ranges overlap and a
+                mechanism would be both dropped as never occurring and folded into the biases.
+
+        Raises:
+            ValueError: If ``threshold`` is outside ``[0, 0.5)``.
         """
+        if not 0.0 <= threshold < 0.5:
+            raise ValueError(f"threshold must satisfy 0 <= threshold < 0.5, got {threshold}")
         to_zero = np.argwhere(self.error_priors <= 0.0 + threshold).reshape(-1)
         to_one = np.argwhere(self.error_priors >= 1.0 - threshold).reshape(-1)
 
         if len(to_one):
-            syndrome_bias = np.sum(self.check_matrix[:, to_one], axis=1).reshape(-1) % 2
-            observables_bias = np.sum(self.check_matrix[:, to_one], axis=1).reshape(-1) % 2
+            syndrome_bias = _column_parity(self.check_matrix, to_one)
+            observables_bias = _column_parity(self.observables_matrix, to_one)
         else:
             syndrome_bias = None
             observables_bias = None
@@ -110,3 +130,8 @@ class CheckMatrices:
             syndrome_bias=syndrome_bias,
             observables_bias=observables_bias,
         )
+
+
+def _column_parity(matrix: csc_matrix, columns: np.ndarray) -> np.ndarray:
+    """Return the mod-2 sum of the given columns of ``matrix`` as a 1-D uint8 array."""
+    return (np.asarray(matrix[:, columns].sum(axis=1)).reshape(-1) % 2).astype(np.uint8)
